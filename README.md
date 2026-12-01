@@ -102,6 +102,28 @@ Windows 10/11 (x64), AVX2 CPU, **32 GB+ RAM**, an SSD, and an **NVIDIA GeForce R
 For the full option list, hardware-RT branch notes, and measured numbers see the docs below and
 [PROVENANCE.md](PROVENANCE.md).
 
+## Performance
+
+Measured on one PC — **GeForce RTX 5080 16 GB**, Ryzen 9 5950X, 48 GB RAM, Windows 11 — Series X profile,
+2560×1440 output, DLSS Quality, **hardware ray tracing on**. "Rendered FPS" is the layer's own frame count; the
+title caps its simulation at 30 fps.
+
+| Scene (by draw load) | Rendered FPS | Frame time |
+|---|---|---|
+| Light (~5–6.5k draws) | **~25 fps** | ~40 ms |
+| Middle (~7–8k draws) | **~22–23 fps** | ~45 ms |
+| Heaviest (≥9.5k draws) | **~19 fps** | ~55–58 ms |
+
+- **DLSS frame generation** multiplies the *shown* rate on top — 2× / 4× / 6× (6× needs an RTX 50). By
+  Streamline's own count it shows exactly 2, 4 and 6 frames per rendered one, e.g. ~25 rendered → **~100 shown at 4×**.
+- Hardware DXR ray tracing costs only **~0–5 ms** over the software light estimate on this card.
+- Under the PortWatch rule (3840×2160 output, DLSS Quality, no frame gen): **17.9 fps** average (15.5 low /
+  20.2 high), 13.2 GB VRAM.
+- Lower-end cards: pick **Software RT** or the **Series S** profile in the launcher (or let **Auto** choose) —
+  both run faster. The in-game **F3** panel shows live FPS, frame time, draws, GPU and VRAM.
+
+Numbers are from the branch measurements in [PROVENANCE.md](PROVENANCE.md); your mileage varies by GPU, CPU and scene.
+
 ## Docs
 
 - [PROVENANCE.md](PROVENANCE.md) — every piece of code, its source and author.
