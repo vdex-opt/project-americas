@@ -1,0 +1,29 @@
+[package]
+name = "launcher"
+description = "Desktop launcher front end: the game library and a Play button."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "americas-launcher"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
+egui = "0.31"
+egui_extras = { version = "0.31", features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "webp"] }
+rfd = "0.15"
+serde = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true
