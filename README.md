@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/logo.jpg" alt="Americas Recomp" width="240">
+
 # Americas Recomp
 
 **Run your own dump of the Xbox Series open-world title natively on Windows — on NVIDIA RTX, with a proper desktop launcher.**
@@ -14,8 +16,6 @@
 ![OS](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4?style=flat-square&logo=windows&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-1.88-b7410e?style=flat-square&logo=rust&logoColor=white)
 ![Status](https://img.shields.io/badge/open%20world-native%20on%20RTX-orange?style=flat-square)
-
-<img src="docs/logo.jpg" alt="Americas Recomp" width="240">
 
 </div>
 
