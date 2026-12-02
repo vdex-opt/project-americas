@@ -250,6 +250,8 @@ struct Launcher {
     exe_path: String,
     build_idx: usize,
     status: Option<(String, bool)>,
+    /// What the last press of "Recommended" found and why it chose as it did.
+    rec_notes: Vec<String>,
     config_path: PathBuf,
     last_saved: String,
 }
@@ -273,7 +275,8 @@ impl Launcher {
         // 2 DLSS model, 3 Frame generation, 4 Console model.
         let choices = vec![
             Choice { label: "Ray tracing", help: "Hardware DXR, the software light estimate, or off.", options: &["Off", "Software", "Hardware"], idx: 2 },
-            Choice { label: "DLSS mode", help: "Super-resolution quality preset.", options: &["Off", "Quality", "Balanced", "Performance"], idx: 1 },
+            // Balanced by default (foxhound v0.8.2; "Recommended" picks by card memory).
+            Choice { label: "DLSS mode", help: "Super-resolution quality preset.", options: &["Off", "Quality", "Balanced", "Performance"], idx: 2 },
             Choice { label: "DLSS model", help: "DLSS preset model (K is the title's tuning).", options: &["Default", "K", "J", "M", "L"], idx: 0 },
             Choice { label: "Frame generation", help: "DLSS / FSR 3 generated frames.", options: &["Off", "2\u{00d7}", "3\u{00d7}", "4\u{00d7}"], idx: 0 },
             Choice { label: "Console model", help: "Device the title is told it runs on.", options: &["Series X", "Series S"], idx: 0 },
@@ -314,6 +317,7 @@ impl Launcher {
             exe_path: String::new(),
             build_idx: 0,
             status: None,
+            rec_notes: Vec::new(),
             config_path: config_file_path(),
             last_saved: String::new(),
         };
@@ -760,20 +764,57 @@ impl Launcher {
                 }
             }
             ui.add_space(10.0);
+            if pill_button(ui, "Recommended").clicked() {
+                let pc = detect_pc();
+                let screen_h = ui.ctx().input(|i| i.viewport().monitor_size.map_or(0.0, |s| s.y * i.pixels_per_point));
+                let rec = recommend(&pc, screen_h.round() as u32);
+                self.apply_recommended(&rec);
+                self.status = Some((rec.summary, true));
+            }
+            ui.add_space(10.0);
             if pill_button(ui, "Reset defaults").clicked() {
                 for (t, v) in self.settings.iter_mut().zip([false]) {
                     t.on = v;
                 }
-                for (c, v) in self.choices.iter_mut().zip([2usize, 1, 0, 0, 0]) {
+                for (c, v) in self.choices.iter_mut().zip([2usize, 2, 0, 0, 0]) {
                     c.idx = v;
                 }
                 for a in self.advanced.iter_mut() {
                     a.idx = 0;
                 }
+                self.rec_notes.clear();
                 self.status = Some(("Settings reset to defaults.".into(), true));
             }
         });
+        if !self.rec_notes.is_empty() {
+            ui.add_space(12.0);
+            for n in &self.rec_notes {
+                ui.label(RichText::new(format!("\u{2022}  {n}")).size(12.5).color(MUTED));
+            }
+        }
         ui.add_space(24.0);
+    }
+
+    /// Set the GRAPHICS choices and the Advanced rows a recommendation names;
+    /// ray tracing, the DLSS model and everything else stay as they are.
+    fn apply_recommended(&mut self, rec: &Recommended) {
+        self.choices[1].idx = rec.dlss;
+        self.choices[3].idx = rec.framegen;
+        self.choices[4].idx = usize::from(rec.series_s);
+        for a in self.advanced.iter_mut() {
+            let want = match a.var {
+                "VICTORY_MENU_RES" => if rec.four_k { "4k" } else { "1440" },
+                // A steady 30 for everyone (60 stays a hand choice).
+                "VICTORY_MENU_FPS" => "30",
+                // v0.8.2 fixed the water's dark blocks: its lighting on for everyone.
+                "VICTORY_WATER_LIGHT" => "",
+                _ => continue,
+            };
+            if let Some(i) = a.options.iter().position(|o| o.0 == want) {
+                a.idx = i;
+            }
+        }
+        self.rec_notes = rec.notes.clone();
     }
 
     fn mods_content(&mut self, ui: &mut egui::Ui) {
@@ -1180,6 +1221,155 @@ struct LaunchPlan {
     cwd: Option<PathBuf>,
 }
 
+/// What the "Recommended" button reads from this PC.
+#[derive(Default)]
+struct PcSpecs {
+    /// The graphics card with the most memory of its own ("" if none found).
+    card: String,
+    /// That card's own memory in GiB (0: not found).
+    vram_gb: f64,
+    amd: bool,
+    /// The PC's RAM in GiB (0: not found).
+    ram_gb: f64,
+    threads: usize,
+}
+
+/// The hardware adapter with the most memory of its own (DXGI), the RAM and
+/// the processor threads.
+#[cfg(windows)]
+fn detect_pc() -> PcSpecs {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    const GIB: f64 = (1u64 << 30) as f64;
+    let mut pc = PcSpecs { threads: std::thread::available_parallelism().map_or(0, |n| n.get()), ..Default::default() };
+    // SAFETY: a factory and its adapters' descriptions; plain COM queries.
+    unsafe {
+        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+            for i in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+                let Ok(d) = adapter.GetDesc1() else { continue };
+                if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
+                }
+                let gb = d.DedicatedVideoMemory as f64 / GIB;
+                if gb > pc.vram_gb {
+                    pc.vram_gb = gb;
+                    pc.card = String::from_utf16_lossy(&d.Description).trim_end_matches('\0').trim().to_owned();
+                    pc.amd = d.VendorId == 0x1002;
+                }
+            }
+        }
+    }
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+        pc.ram_gb = m.ullTotalPhys as f64 / GIB;
+    }
+    pc
+}
+
+#[cfg(not(windows))]
+fn detect_pc() -> PcSpecs {
+    PcSpecs { threads: std::thread::available_parallelism().map_or(0, |n| n.get()), ..Default::default() }
+}
+
+/// 20, 30, 40, 50 for a GeForce RTX card of that series; 0: another card.
+fn rtx_series(card: &str) -> u32 {
+    let Some(at) = card.find("RTX") else { return 0 };
+    let digits: String = card[at + 3..].trim_start().chars().take_while(char::is_ascii_digit).collect();
+    if digits.len() == 4 { digits[..2].parse().unwrap_or(0) } else { 0 }
+}
+
+/// What "Recommended" sets, in the launcher's own terms.
+struct Recommended {
+    series_s: bool,
+    /// Index into the "DLSS mode" choice: 0 Off, 1 Quality, 2 Balanced, 3 Performance.
+    dlss: usize,
+    /// The Series X picture at 3840x2160 instead of 2560x1440.
+    four_k: bool,
+    /// Index into the "Frame generation" choice (0: Off, which is all v0.8.3 recommends).
+    framegen: usize,
+    /// One line for the toast.
+    summary: String,
+    notes: Vec<String>,
+}
+
+/// foxhound v0.8.2's Recommended settings by card memory
+/// (readmet3xt-lab/foxhound 2602512a, measured there on a 12 GB card only;
+/// the Series X profile takes about 11.6 GB at 1440p), the same tiers as
+/// `scripts/play-americas.ps1 -Auto`:
+///
+/// - under 10 GB: Series S profile, DLSS Performance;
+/// - 10 to 19 GB: Series X 1440p, DLSS Balanced (16 GB and a 4K monitor: 4K, Performance);
+/// - 20 GB and more: Series X 1440p, DLSS Quality (4K monitor: 4K, Balanced);
+/// - AMD: the same profile and output, no DLSS (AMD FSR upscaling where its DLL
+///   is there, else the title's own FidelityFX upscaling).
+///
+/// v0.8.3 (foxhound 4caeda24): under 20 GB of RAM the Series S profile
+/// whatever the card (the program holds 22 to 25 GB even as Series S), and
+/// frame generation left off: only where a steady 30 fps is rendered without
+/// it (generated frames over fewer feel worse than they look). A steady 30 fps
+/// for everyone. `screen_h`: the monitor's height in pixels (0: not known).
+fn recommend(pc: &PcSpecs, screen_h: u32) -> Recommended {
+    let gb = pc.vram_gb;
+    let series = rtx_series(&pc.card);
+    let monitor_4k = screen_h >= 2160;
+    let mut notes = Vec::new();
+    let (mut series_s, mut dlss, mut four_k) = (false, 2, false);
+    if gb <= 0.0 {
+        notes.push("No graphics card found: Series X 1440p, DLSS Balanced.".to_owned());
+    } else if gb < 10.0 {
+        (series_s, dlss) = (true, 3);
+        notes.push(format!("{gb:.0} GB of card memory: the Series S profile, the lightest on memory. Close other programs that use the graphics card."));
+    } else if pc.ram_gb > 0.0 && pc.ram_gb < 20.0 {
+        series_s = true;
+        if gb >= 19.5 {
+            dlss = 1;
+        }
+        notes.push(format!("{:.0} GB of RAM: the Series S profile, the lighter of the two on the PC's memory. It still holds 22 to 25 GB (Series X about 28 GB), so expect paging and stutter; close other programs and keep a page file of at least 40 GB on an SSD.", pc.ram_gb.ceil()));
+    } else if gb >= 19.5 {
+        if monitor_4k {
+            (four_k, dlss) = (true, 2);
+            notes.push("4K monitor and 20 GB or more of card memory: 4K output with DLSS Balanced (not tested on a 4K monitor).".to_owned());
+        } else {
+            dlss = 1;
+        }
+    } else if gb >= 15.5 && monitor_4k {
+        (four_k, dlss) = (true, 3);
+        notes.push("4K monitor and 16 GB or more of card memory: 4K output with DLSS Performance (not tested on a 4K monitor).".to_owned());
+    } else if monitor_4k {
+        notes.push("4K monitor, but under 16 GB of card memory: 1440p, scaled to the monitor.".to_owned());
+    }
+    // Frame generation: left off (foxhound v0.8.3's rule). Turn it on only where the F3 panel shows a
+    // steady 30 rendered fps in busy scenes.
+    let framegen = 0;
+    if series >= 40 {
+        notes.push("Frame generation is left off: turn it on only if the game already renders a steady 30 fps without it (the F3 panel shows the rendered rate); over fewer, generated frames feel worse than they look.".to_owned());
+    }
+    if pc.amd {
+        dlss = 0;
+        notes.push("AMD card: no DLSS; AMD FSR upscaling is used where AMD's FidelityFX upscaler DLL is set up, else the game's own. FSR 3 frame generation can be turned on by hand (FRAME GEN TYPE in Advanced) under the same rule.".to_owned());
+    }
+    if pc.ram_gb >= 29.5 && pc.threads >= 12 {
+        notes.push("Frame rate 30, steady. 60 can be chosen by hand (FRAME RATE CAP): more frames in light scenes, busy city scenes stay near 20-30, so the rate swings.".to_owned());
+    } else {
+        notes.push("Frame rate 30, steady (60 also needs 30 GB of RAM and 12 processor threads or more).".to_owned());
+    }
+    if pc.ram_gb > 0.0 && pc.ram_gb < 29.5 {
+        notes.push(format!("{:.0} GB of RAM: the game uses about 48 GB of memory in all, so the page file must cover the rest.", pc.ram_gb));
+    }
+    if pc.threads > 0 && pc.threads < 12 {
+        notes.push(format!("{} processor threads: the processor is the limit in busy scenes, expect under 30 fps there.", pc.threads));
+    }
+    let card = if pc.card.is_empty() { "No card found".to_owned() } else { format!("{}, {gb:.0} GB", pc.card) };
+    let profile = if series_s { "Series S" } else if four_k { "Series X 4K" } else { "Series X 1440p" };
+    let mode = ["off", "Quality", "Balanced", "Performance"][dlss];
+    let summary = format!("Recommended for {card}: {profile}, DLSS {mode}, 30 fps, frame gen off");
+    Recommended { series_s, dlss, four_k, framegen, summary, notes }
+}
+
 /// The directory the launcher exe sits in.
 fn launcher_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(std::path::Path::to_path_buf)
@@ -1584,5 +1774,64 @@ fn round_window_corners() {
             let pref: u32 = 2; // DWMWCP_ROUND
             DwmSetWindowAttribute(hwnd, 33, &pref as *const u32 as *const c_void, 4);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PcSpecs, detect_pc, recommend, rtx_series};
+
+    /// What this PC reads as (`cargo test -p launcher -- --ignored --nocapture`).
+    #[test]
+    #[ignore = "reads this PC's hardware"]
+    fn detect_this_pc() {
+        let pc = detect_pc();
+        println!("{} {:.1} GB, amd={}, RAM {:.1} GB, {} threads", pc.card, pc.vram_gb, pc.amd, pc.ram_gb, pc.threads);
+        let r = recommend(&pc, 1080);
+        println!("{}", r.summary);
+        for n in r.notes {
+            println!("  {n}");
+        }
+    }
+
+    fn pc(card: &str, vram_gb: f64) -> PcSpecs {
+        pc_ram(card, vram_gb, 32.0)
+    }
+
+    fn pc_ram(card: &str, vram_gb: f64, ram_gb: f64) -> PcSpecs {
+        PcSpecs { card: card.to_owned(), vram_gb, amd: card.contains("Radeon"), ram_gb, threads: 16 }
+    }
+
+    #[test]
+    fn rtx_series_from_names() {
+        assert_eq!(rtx_series("NVIDIA GeForce RTX 5060 Ti"), 50);
+        assert_eq!(rtx_series("NVIDIA GeForce RTX 4070 SUPER"), 40);
+        assert_eq!(rtx_series("NVIDIA GeForce RTX 3060"), 30);
+        assert_eq!(rtx_series("NVIDIA GeForce GTX 1080"), 0);
+        assert_eq!(rtx_series("AMD Radeon RX 7900 XTX"), 0);
+    }
+
+    /// foxhound v0.8.2's tiers with v0.8.3's RAM rule and frame generation off:
+    /// (series_s, dlss, four_k, framegen).
+    #[test]
+    fn v083_tiers() {
+        let t = |p: &PcSpecs, h| {
+            let r = recommend(p, h);
+            (r.series_s, r.dlss, r.four_k, r.framegen)
+        };
+        assert_eq!(t(&pc("NVIDIA GeForce RTX 4060", 8.0), 1080), (true, 3, false, 0));
+        assert_eq!(t(&pc("NVIDIA GeForce RTX 3060", 12.0), 1440), (false, 2, false, 0));
+        assert_eq!(t(&pc("NVIDIA GeForce RTX 4070 SUPER", 12.0), 1440), (false, 2, false, 0));
+        assert_eq!(t(&pc("NVIDIA GeForce RTX 5060 Ti", 15.9), 2160), (false, 3, true, 0));
+        assert_eq!(t(&pc("NVIDIA GeForce RTX 5060 Ti", 15.9), 1080), (false, 2, false, 0));
+        assert_eq!(t(&pc("NVIDIA GeForce RTX 4090", 24.0), 1440), (false, 1, false, 0));
+        assert_eq!(t(&pc("NVIDIA GeForce RTX 5090", 32.0), 2160), (false, 2, true, 0));
+        // Under 20 GB of RAM: Series S whatever the card, DLSS by card memory.
+        assert_eq!(t(&pc_ram("NVIDIA GeForce RTX 4070 SUPER", 12.0, 15.9), 1440), (true, 2, false, 0));
+        assert_eq!(t(&pc_ram("NVIDIA GeForce RTX 4090", 24.0, 15.9), 2160), (true, 1, false, 0));
+        assert_eq!(t(&pc_ram("NVIDIA GeForce RTX 4060", 8.0, 15.9), 1080), (true, 3, false, 0));
+        assert_eq!(t(&pc("AMD Radeon RX 7900 XTX", 24.0), 1440), (false, 0, false, 0));
+        assert_eq!(t(&pc("AMD Radeon RX 7600", 8.0), 1080), (true, 0, false, 0));
+        assert_eq!(t(&PcSpecs::default(), 0), (false, 2, false, 0));
     }
 }

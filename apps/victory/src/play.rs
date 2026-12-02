@@ -85,7 +85,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_TEXTURE_CATCHUP", "0"),
-    ("VICTORY_TEXTURE_STAGE_MS", "16"),
+    // foxhound v0.8.3's texture defaults (short drives on their 12 GB card: 20 -> 25 fps median):
+    // the texture pass may take 24 ms a frame, a slot keeps showing its old texture until the new
+    // one is up, and the texture pass works through a copy of its queue
+    ("VICTORY_TEXTURE_STAGE_MS", "24"),
+    ("VICTORY_KEEP_SHOWN", "2"),
+    ("VICTORY_QUEUE_SNAPSHOT", "1"),
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
@@ -267,6 +272,22 @@ fn amd_home() -> Result<PathBuf> {
 
 fn has_fsr(dir: &Path) -> bool {
     FSR_FILES.iter().all(|f| dir.join(f).is_file())
+}
+
+/// The PC's RAM in GiB, as Windows reports it (a little under what is installed).
+#[cfg(windows)]
+fn ram_gb() -> Option<f64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| m.ullTotalPhys as f64 / (1u64 << 30) as f64)
+}
+
+#[cfg(not(windows))]
+fn ram_gb() -> Option<f64> {
+    None
 }
 
 /// The folder with AMD's FSR 3 files: the one `VICTORY_FIDELITYFX_DIR` names,
@@ -863,6 +884,23 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    // foxhound v0.8.3, by the PC's memory: over 16 GB of RAM, memory pressure judged by the PC's
+    // own size; at 16 GB, the layer's copies of the title's memory made smaller. A switch given
+    // (F1 file, environment) wins.
+    match ram_gb() {
+        Some(gb) if gb > 16.5 => drop(s.entry("VICTORY_PRESSURE_RELATIVE".to_owned()).or_insert_with(|| "1".to_owned())),
+        Some(_) => {
+            s.entry("VICTORY_WINDOW_KB".to_owned()).or_insert_with(|| "1024".to_owned());
+            s.entry("VICTORY_WINDOW_TAILS".to_owned()).or_insert_with(|| "1".to_owned());
+        }
+        None => {}
+    }
+    // AMD FSR upscaling where DLSS upscaling is not available (an AMD or Intel card, or no NVIDIA
+    // files), from AMD's files when they are here; without its upscaler DLL the log says so once.
+    s.entry("VICTORY_FSR_UPSCALE".to_owned()).or_insert_with(|| "auto".to_owned());
+    if let Some(dir) = fidelityfx_dir(&here) {
+        s.entry("VICTORY_FIDELITYFX_DIR".to_owned()).or_insert_with(|| dir.to_string_lossy().into_owned());
+    }
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") {

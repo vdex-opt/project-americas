@@ -55,7 +55,9 @@ and it drives it directly; from a dev tree it falls back to `cargo run -p victor
   preload) plus an **Advanced** group that mirrors the complete in-game **F1 menu** (read from the runtime's own
   menu table). Every option maps 1:1 to the real `VICTORY_*` variable and is written to
   `%LOCALAPPDATA%\victory\victory-settings.txt` — the same file the F1 menu writes — so the game starts with your
-  choices. Paths for your **game dump** and **EXE** with Browse pickers.
+  choices. Paths for your **game dump** and **EXE** with Browse pickers. **Recommended** reads your card's
+  memory, the monitor, RAM and processor threads and sets the profile, DLSS mode, frame generation (off) and a steady
+  30 fps by [foxhound's tiers](#recommended-settings); DLSS defaults to **Balanced**.
 - **Mods** — **Import mod**: pick a proxy-DLL mod menu; enabling it drops the DLL into a free proxy slot beside
   `victory.exe` (`winmm`, `version`, `dxgi`, …), the way the runtime loads mods; disabling removes only files the
   launcher placed. A **Perks** group (single-player cheats) staged to `cheats.toml` for a trainer.
@@ -127,6 +129,79 @@ frame count; the title caps its simulation at 30 fps.
   both run faster. The in-game **F3** panel shows live FPS, frame time, draws, GPU and VRAM.
 
 Numbers are from the branch measurements in [PROVENANCE.md](PROVENANCE.md); your mileage varies by GPU, CPU and scene.
+
+### foxhound v0.8.2 in this tree
+
+[foxhound v0.8.2](https://github.com/readmet3xt-lab/foxhound/releases/tag/v0.8.2)'s runtime work is merged here
+(numbers are foxhound's, from their RTX 4070 SUPER): console float ops (max, min, median of three, `0*x=0`
+multiply) mapped to native NVIDIA instructions where bit-exact — night-city GPU work **8–10 ms less**, volumetric
+light **5.0 → 1.2 ms**, tiled lighting **4.1 → 0.2 ms** (`VICTORY_HOST_FLOAT=0` turns it off); one GPU pass per
+resource for change checks (`VICTORY_CARD_BATCH`); fewer CPU waits on submission (`VICTORY_SUBMIT_SPLIT`,
+`VICTORY_ASK_FIRST`, `VICTORY_OFF_LINE`, on in the launch scripts); water lighting tiles all lit; GPU particle
+emitters translated; FSR 3 frame generation with FidelityFX SDK 2.3.0; the ocean height map read back for both
+consoles' layouts. Kept ours where both forks had the feature (Windows 10 D3D12 runtime, PlayStation pads, XAsync
+completion: foxhound's rewrite stopped the title at start-up here).
+
+### foxhound v0.8.3 in this tree
+
+[foxhound v0.8.3](https://github.com/readmet3xt-lab/foxhound/releases/tag/v0.8.3) is merged too (numbers are
+foxhound's, from a 12 GB RTX card with 32 GB of RAM):
+
+- **Texture defaults** — a slot keeps showing its old texture until the new one is up (`VICTORY_KEEP_SHOWN=2`),
+  the texture pass works through a copy of its queue (`VICTORY_QUEUE_SNAPSHOT=1`) and may take 24 ms a frame
+  (`VICTORY_TEXTURE_STAGE_MS=24`), memory pressure judged by the PC's own size with more than 16 GB of RAM
+  (`VICTORY_PRESSURE_RELATIVE=1`): short drives **~20 → ~25 fps** median (slowest tenth 17 → 19). Each turns
+  back with `=1`, `=0`, `=16`, `=0`. With 16 GB of RAM the layer's memory copies are made smaller
+  (`VICTORY_WINDOW_KB=1024`, `VICTORY_WINDOW_TAILS=1`).
+- **Memory** — an upload-space pool, a tile pool, pooled objects, guard pages (`VICTORY_GUARD_PAGES_MOST`,
+  `_HOT_MS`), commit growth and pressure-aware trimming.
+- **Upscaling and frame generation** — AMD **FSR upscaling** (FSR 4 where the driver offers it, else 3.1;
+  `VICTORY_FSR_UPSCALE`, set to `auto` here: used only where DLSS upscaling is not available, from AMD's
+  `amd_fidelityfx_upscaler_dx12.dll` in `amd-sdk\FidelityFX\bin`), a frame-generation gate
+  (`VICTORY_FRAMEGEN_MIN_FPS=30` holds it off under 30 fps), **3440×1440** output (`VICTORY_NATIVE_ULTRAWIDE`),
+  DLSS Ultra Performance.
+- **Shaders** — loop trip counts, native integer ops, null views, buffer-store lowering, mesh/pixel linking under
+  the 32 KiB mesh-output limit, a BVH-builder stub (`VICTORY_BVH_STUB`).
+- **Title profiles** — see [below](#title-profile).
+
+Kept ours where both forks built the same thing: hardware DXR ray tracing (foxhound's start-up check, per-card
+budget and shadow-ray binding added to it), live 2×–6× frame generation, the read-back pool, the NaN guard,
+PlayStation pads, the F3 panel. Not taken: foxhound's per-wave meet lowering (it builds on wave code this tree
+left out at v0.8.2) and its raw-HID pad fixes (our pad code does not have those bugs).
+
+### Recommended settings
+
+What the launcher's **Recommended** button and `scripts\play-americas.ps1` (auto mode) pick — foxhound's rules
+(only a 12 GB card with 32 GB of RAM was measured by them; the rest follow from memory use):
+
+| Card memory | RAM | Profile / output | DLSS (4K monitor) |
+|---|---|---|---|
+| under 10 GB | any | Series S | Performance |
+| any | under 20 GB | Series S (the program holds 22–25 GB even so) | by card memory, as below |
+| 10–19 GB | 20 GB+ | Series X 1440p (16 GB + 4K monitor: 4K) | Balanced (Performance) |
+| 20 GB and more | 20 GB+ | Series X 1440p (4K monitor: 4K) | Quality (Balanced) |
+| AMD | — | same profile and output by memory | off — FSR upscaling, else the game's own |
+
+A steady **30 fps** for everyone; 60 stays a hand choice (busy city scenes stay near 20–30, so the rate swings,
+and it wants 30 GB of RAM and 12 threads). **Frame generation is left off:** turn it on only where the F3 panel
+shows a steady 30 *rendered* fps in busy scenes — generated frames over fewer feel worse than they look. With
+16 GB of RAM keep a page file of at least 40 GB on an SSD (the game uses about 48 GB of memory in all).
+
+### Title profile
+
+Since v0.8.3 everything specific to the game — where its executable is patched (native 1440p / ultrawide output),
+which of its shaders play which role, and the constant tables its packed (BCPack) textures need — lives in a
+**title profile** kept **outside this repository** (as foxhound's; see [docs/title-profile-format.md](docs/title-profile-format.md)).
+Without one the layer still runs, but at the stock output, without BCPack texture decoding and without the
+profile's shader fixes (the log says so once). Install yours once per dump:
+
+```powershell
+victory title-profile install D:\path\to\profile.toml "D:\MyDump\game_scarlett_master.exe"
+victory title-profile status "D:\MyDump\game_scarlett_master.exe"     # loaded / other-version / refused / not-loaded
+```
+
+It is checked against your executable (another build is refused) and copied to
+`%LOCALAPPDATA%\foxhound\profiles\<hash>`. No profile is shipped here.
 
 ## Docs
 

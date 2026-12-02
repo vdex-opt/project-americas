@@ -1,6 +1,6 @@
 # Starts the game on project-americas-recomp: hardware DXR ray tracing with the settings of scripts\play-hwrt.ps1
 # (see PROVENANCE.md), adjusted for a one-die CPU and a 16 GB card, through scripts\play-foxhound.ps1 (Series X
-# profile, 2560x1440, DLSS Quality by default; the F1 menu works as usual).
+# profile, 2560x1440, DLSS Balanced by default as foxhound v0.8.2; the F1 menu works as usual).
 #
 #   .\scripts\play-americas.ps1                          first run fetches DLSS (+ AMD FSR only on cards without
 #                                                        DLSS frame generation); the game folder is read
@@ -21,7 +21,7 @@
 param(
     [string]$Exe,
     [ValidateSet('diag', 'release')][string]$Build = 'release',
-    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'balanced',
     # 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080 upscaled by the title; 4k: the stock 3840x2160.
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
     # The Series S profile (1280x720 inside: faster, softer).
@@ -79,16 +79,36 @@ function Get-Specs {
             $vc = Get-CimInstance Win32_VideoController -ErrorAction Stop | Where-Object { $_.AdapterRAM -gt 0 } | Sort-Object AdapterRAM -Descending | Select-Object -First 1
             if ($vc) { $gpu = $vc.Name; $vramMb = [int]([math]::Round($vc.AdapterRAM / 1MB)) }
         } catch {}
+        # The display driver's own 64-bit figure (AMD and Intel cards: no nvidia-smi), the largest card listed.
+        try {
+            $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+            $best = Get-ChildItem -LiteralPath $key -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' } | ForEach-Object {
+                $q = $_.GetValue('HardwareInformation.qwMemorySize'); $n = $_.GetValue('DriverDesc')
+                if ($q) { [pscustomobject]@{ Name = $n; Mb = [int]([uint64]$q / 1MB) } }
+            } | Sort-Object Mb -Descending | Select-Object -First 1
+            if ($best -and $best.Mb -gt $vramMb) { $vramMb = $best.Mb; if ($best.Name) { $gpu = $best.Name } }
+        } catch {}
     }
     $ramGb = 0
     try { $ramGb = [int]([math]::Round((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB)) } catch {}
-    [pscustomobject]@{ Gpu = $gpu; VramMb = $vramMb; RamGb = $ramGb }
+    # The monitor's height in real pixels (Win32_VideoController reports the mode, whatever Windows' scaling is).
+    $monitorH = 0
+    try { $monitorH = [int](Get-CimInstance Win32_VideoController -ErrorAction Stop | Measure-Object CurrentVerticalResolution -Maximum).Maximum } catch {}
+    [pscustomobject]@{ Gpu = $gpu; VramMb = $vramMb; RamGb = $ramGb; MonitorH = $monitorH }
 }
 
-# --- Auto preset from the specs. foxhound has no auto picker (fixed Series X 1440p DLSS Quality); this mirrors
-# the thresholds in the task brief and the README's tested baseline (RTX 4070 SUPER 12 GB -> Series X 1440p DLSS
-# Quality, ~8 GB VRAM). Tiers: <8 GB -> Series S Performance; 8-12 GB or RTX 20/30 -> Series X 1440p, lighter DLSS,
-# frame-gen only on RTX 40+; >=12 GB and RTX 40/50 -> Series X 1440p DLSS Quality, frame-gen (3x on RTX 50). ---
+# --- Auto preset from the specs: foxhound v0.8.2's Recommended tiers by card memory (readmet3xt-lab/foxhound
+# 2602512a; measured there on a 12 GB card only, the others follow from memory use: the Series X profile takes
+# about 11.6 GB at 1440p):
+#   under 10 GB    Series S profile, DLSS Performance
+#   10 to 19 GB    Series X 1440p, DLSS Balanced (16 GB and a 4K monitor: 4K output, DLSS Performance)
+#   20 GB and more Series X 1440p, DLSS Quality (4K monitor: 4K output, DLSS Balanced)
+#   AMD            the same profile and output by memory, no DLSS (AMD FSR upscaling where its DLL is there,
+#                  else the title's own FidelityFX upscaling)
+# v0.8.3 (foxhound 4caeda24): under 20 GB of RAM the Series S profile whatever the card (the program holds 22 to
+# 25 GB even as Series S, about 28 GB as Series X); frame generation left off (foxhound's rule: only where a
+# steady 30 fps is rendered without it; generated frames over fewer feel worse than they look; -FrameGen turns it
+# on by hand). Frame rate: a steady 30 (the -Fps default) for everyone. ---
 function Get-AutoPreset($spec) {
     $vramGb = if ($spec.VramMb -gt 0) { [math]::Round($spec.VramMb / 1024.0, 1) } else { 0 }
     $gen = 0
@@ -96,15 +116,22 @@ function Get-AutoPreset($spec) {
     elseif ($spec.Gpu -match 'RTX\s*40') { $gen = 40 }
     elseif ($spec.Gpu -match 'RTX\s*30') { $gen = 30 }
     elseif ($spec.Gpu -match 'RTX\s*20') { $gen = 20 }
+    $amd = $spec.Gpu -match 'AMD|Radeon'
+    $monitor4k = $spec.MonitorH -ge 2160
 
-    $p = [pscustomobject]@{ Dlss = 'quality'; Res = '1440'; SeriesS = $false; FrameGen = $false; FrameGenX = 2 }
-    if ($vramGb -gt 0 -and $vramGb -lt 8) {
-        $p.SeriesS = $true; $p.Dlss = 'performance'; $p.FrameGen = $false
-    } elseif (($vramGb -gt 0 -and $vramGb -lt 12) -or ($gen -ne 0 -and $gen -le 30)) {
-        $p.SeriesS = $false; $p.Res = '1440'; $p.Dlss = 'balanced'; $p.FrameGen = ($gen -ge 40); $p.FrameGenX = 2
-    } elseif ($vramGb -ge 12 -and $gen -ge 40) {
-        $p.SeriesS = $false; $p.Res = '1440'; $p.Dlss = 'quality'; $p.FrameGen = $true; $p.FrameGenX = $(if ($gen -ge 50) { 3 } else { 2 })
-    } # else (unknown GPU / no VRAM reading): the conservative default above (Series X 1440p DLSS Quality, no FG).
+    # Unknown card or no memory reading: Series X 1440p, DLSS Balanced, no frame generation.
+    $p = [pscustomobject]@{ Dlss = 'balanced'; Res = '1440'; SeriesS = $false; FrameGen = $false; FrameGenX = 2 }
+    if ($vramGb -gt 0 -and $vramGb -lt 10) {
+        $p.SeriesS = $true; $p.Dlss = 'performance'
+    } elseif ($spec.RamGb -gt 0 -and $spec.RamGb -lt 20) {
+        $p.SeriesS = $true   # DLSS by card memory as Series X would (10-19 GB: Balanced, 20+: Quality)
+        if ($vramGb -ge 19.5) { $p.Dlss = 'quality' }
+    } elseif ($vramGb -ge 19.5) {
+        if ($monitor4k) { $p.Res = '4k'; $p.Dlss = 'balanced' } else { $p.Dlss = 'quality' }
+    } elseif ($vramGb -ge 15.5 -and $monitor4k) {
+        $p.Res = '4k'; $p.Dlss = 'performance'
+    } # else 10 to 19 GB: Series X 1440p, DLSS Balanced (the default above).
+    if ($amd) { $p.Dlss = 'off' }
     $p
 }
 
@@ -127,7 +154,7 @@ if ($Auto) {
     if (-not $PSBoundParameters.ContainsKey('FrameGenX')) { $FrameGenX = $preset.FrameGenX }
 }
 
-Write-Host ("GPU: {0}  VRAM: {1}  RAM: {2} GB" -f ($(if ($spec.Gpu) { $spec.Gpu } else { 'unknown' })), ($(if ($spec.VramMb -gt 0) { "$([math]::Round($spec.VramMb/1024.0,1)) GB" } else { 'unknown' })), $spec.RamGb)
+Write-Host ("GPU: {0}  VRAM: {1}  RAM: {2} GB  Monitor: {3}" -f ($(if ($spec.Gpu) { $spec.Gpu } else { 'unknown' })), ($(if ($spec.VramMb -gt 0) { "$([math]::Round($spec.VramMb/1024.0,1)) GB" } else { 'unknown' })), $spec.RamGb, ($(if ($spec.MonitorH -gt 0) { "$($spec.MonitorH)p" } else { 'unknown' })))
 if ($Auto) { Write-Host ("Auto preset: {0}, DLSS {1}, {2}{3}" -f ($(if ($SeriesS) { 'Series S' } else { "Series X $Res" }), $Dlss, ($(if ($FrameGen) { "Frame Gen ${FrameGenX}x" } else { 'no Frame Gen' })), '')) }
 else { Write-Host "Auto off (explicit flags given)." }
 
@@ -176,6 +203,14 @@ $more.VICTORY_DLSS_PRESET = 'k'; $more.VICTORY_MIP_BIAS_TITLE = '1'
 # translates, but no such pipeline has been made or drawn on a card with this tree yet: off until tried.
 # -Set 'VICTORY_GEOMETRY_STAGE=1' tries it.
 $more.VICTORY_GEOMETRY_STAGE = '0'
+# foxhound v0.8.3: on a 16 GB PC the layer's copies of the program's memory are made smaller (play-foxhound.ps1
+# sets VICTORY_PRESSURE_RELATIVE above 16 GB itself).
+if ($spec.RamGb -gt 0 -and $spec.RamGb -le 16.5) { $more.VICTORY_WINDOW_KB = '1024'; $more.VICTORY_WINDOW_TAILS = '1' }
+# AMD FSR upscaling where DLSS upscaling is not available (an AMD or Intel card), from AMD's FidelityFX DLLs in
+# amd-sdk\FidelityFX\bin when they are there (amd_fidelityfx_upscaler_dx12.dll; without it the log says so once).
+$more.VICTORY_FSR_UPSCALE = 'auto'
+$fxDir = Join-Path $repo 'amd-sdk\FidelityFX\bin'
+if (Test-Path -LiteralPath $fxDir) { $more.VICTORY_FIDELITYFX_DIR = $fxDir }
 if ($WaterLightOff) { $more.VICTORY_WATER_LIGHT = '0' }
 if ($NoEvict) { $more.VICTORY_SLOT_EVICT = '0' }
 foreach ($pair in ($Set -split ';')) {
