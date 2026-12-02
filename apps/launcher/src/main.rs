@@ -128,7 +128,7 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([980.0, 560.0])
         .with_decorations(false)
         .with_transparent(false)
-        .with_title("Americas Recomp");
+        .with_title("Project Americas");
     // Taskbar / title-bar icon: the AR logo (skipped if it can't be decoded).
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
@@ -494,8 +494,8 @@ impl Launcher {
         // Expanded header: app logo + wordmark + collapse button.
         let lr = Rect::from_min_size(pos2(pr.left() + 20.0, pr.top() + 22.0), vec2(44.0, 44.0));
         egui::Image::new(applogo()).corner_radius(11).fit_to_exact_size(lr.size()).paint_at(ui, lr);
-        ui.painter().text(pos2(lr.right() + 12.0, lr.center().y - 9.0), Align2::LEFT_CENTER, "AMERICAS", strong(16.0), TEXT);
-        ui.painter().text(pos2(lr.right() + 12.0, lr.center().y + 9.0), Align2::LEFT_CENTER, "RECOMP", FontId::proportional(12.0), MUTED);
+        ui.painter().text(pos2(lr.right() + 12.0, lr.center().y - 9.0), Align2::LEFT_CENTER, "PROJECT", strong(16.0), TEXT);
+        ui.painter().text(pos2(lr.right() + 12.0, lr.center().y + 9.0), Align2::LEFT_CENTER, "AMERICAS", FontId::proportional(12.0), MUTED);
         let cb = Rect::from_min_size(pos2(pr.right() - 40.0, pr.top() + 32.0), vec2(28.0, 24.0));
         let cr = ui.interact(cb, ui.id().with("collapse"), Sense::click());
         if cr.hovered() {
@@ -611,8 +611,8 @@ impl Launcher {
         let top_area = full.top() + 52.0;
         let start_y = (top_area + ((full.bottom() - top_area) - block_h) / 2.0).max(top_area + 8.0);
 
-        // "AMERICAS RECOMP" on two bold lines, with a soft drop shadow.
-        for (i, line) in ["AMERICAS", "RECOMP"].into_iter().enumerate() {
+        // "PROJECT AMERICAS" on two bold lines, with a soft drop shadow.
+        for (i, line) in ["PROJECT", "AMERICAS"].into_iter().enumerate() {
             let ty = start_y + i as f32 * line_h;
             ui.painter().text(pos2(x + 2.0, ty + 3.0), Align2::LEFT_TOP, line, title_font.clone(), Color32::from_black_alpha(150));
             ui.painter().text(pos2(x, ty), Align2::LEFT_TOP, line, title_font.clone(), TEXT);
@@ -1164,7 +1164,7 @@ impl Launcher {
     /// Write the staged single-player perks to `cheats.toml` beside the exe.
     fn write_cheats(&self) {
         let path = config_file_path().with_file_name("cheats.toml");
-        let mut s = String::from("# Americas Recomp \u{2014} staged single-player perks for a trainer DLL to read.\n# NOTE: these are NOT yet active in the base runtime (no cheat hook exists).\n[perks]\n");
+        let mut s = String::from("# Project Americas \u{2014} staged single-player perks for a trainer DLL to read.\n# NOTE: these are NOT yet active in the base runtime (no cheat hook exists).\n[perks]\n");
         for (t, (_, key, _)) in self.perks.iter().zip(PERKS) {
             s.push_str(&format!("{key} = {}\n", t.on));
         }
@@ -1575,7 +1575,7 @@ fn round_window_corners() {
     unsafe extern "system" {
         fn DwmSetWindowAttribute(hwnd: *mut c_void, attr: u32, value: *const c_void, cb: u32) -> i32;
     }
-    let title: Vec<u16> = "Americas Recomp".encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "Project Americas".encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: a null class matches any window; `title` is a valid NUL-terminated
     // UTF-16 string; `pref` is a u32 passed with its own size (attr 33 = DWMWA_WINDOW_CORNER_PREFERENCE).
     unsafe {

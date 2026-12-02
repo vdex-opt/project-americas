@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="docs/logo.jpg" alt="Americas Recomp" width="240">
+<img src="docs/logo.jpg" alt="Project Americas" width="240">
 
-# Americas Recomp
+# Project Americas
 
-**Run your own dump of the Xbox Series open-world title natively on Windows — on NVIDIA RTX, with a proper desktop launcher.**
+**An Xbox-to-Windows compatibility layer for your own dump of the Xbox Series open-world title — native on NVIDIA RTX, with a proper desktop launcher.**
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/vdex-opt/project-americas-recomp?style=flat-square)](https://github.com/vdex-opt/project-americas-recomp/stargazers)
@@ -29,7 +29,7 @@
 
 ## What this is
 
-**Americas Recomp** is a fork of the **VIctory → VIctory-NVIDIA → foxhound** lineage — a
+**Project Americas** is a fork of the **VIctory → VIctory-NVIDIA → foxhound** lineage — a
 compatibility layer that runs an Xbox Series build of the title natively on Windows from files **you** supply,
 tuned for **NVIDIA RTX** cards (DLSS, frame generation, and an optional hardware DXR path). Almost all of the
 engine work is other people's; every piece and its author is listed in **[PROVENANCE.md](PROVENANCE.md)** and
@@ -104,11 +104,15 @@ For the full option list, hardware-RT branch notes, and measured numbers see the
 
 ## Performance
 
-Measured on one PC — **GeForce RTX 5080 16 GB**, Ryzen 9 5950X, 48 GB RAM, Windows 11 — Series X profile,
-2560×1440 output, DLSS Quality, **hardware ray tracing on**. "Rendered FPS" is the layer's own frame count; the
-title caps its simulation at 30 fps.
+On this build's test machine — **GeForce RTX 5060 Ti 16 GB, Ryzen 7 7700, 32 GB RAM, Windows 11** — at the
+Series X profile, 2560×1440, DLSS Quality with hardware ray tracing, it runs **up to the title's 30 fps
+simulation cap**, with DLSS frame generation multiplying the *shown* rate on top.
 
-| Scene (by draw load) | Rendered FPS | Frame time |
+**Reference measurements — GeForce RTX 5080 16 GB** (a different card; see [PROVENANCE.md](PROVENANCE.md)) —
+Series X profile, 2560×1440 output, DLSS Quality, hardware ray tracing on. "Rendered FPS" is the layer's own
+frame count; the title caps its simulation at 30 fps.
+
+| Scene (by draw load) | Rendered FPS (RTX 5080) | Frame time |
 |---|---|---|
 | Light (~5–6.5k draws) | **~25 fps** | ~40 ms |
 | Middle (~7–8k draws) | **~22–23 fps** | ~45 ms |
@@ -116,9 +120,9 @@ title caps its simulation at 30 fps.
 
 - **DLSS frame generation** multiplies the *shown* rate on top — 2× / 4× / 6× (6× needs an RTX 50). By
   Streamline's own count it shows exactly 2, 4 and 6 frames per rendered one, e.g. ~25 rendered → **~100 shown at 4×**.
-- Hardware DXR ray tracing costs only **~0–5 ms** over the software light estimate on this card.
-- Under the PortWatch rule (3840×2160 output, DLSS Quality, no frame gen): **17.9 fps** average (15.5 low /
-  20.2 high), 13.2 GB VRAM.
+- Hardware DXR ray tracing costs only **~0–5 ms** over the software light estimate on the RTX 5080 reference card.
+- Under the PortWatch rule (3840×2160 output, DLSS Quality, no frame gen) **on the RTX 5080 reference rig**:
+  **17.9 fps** average (15.5 low / 20.2 high), 13.2 GB VRAM.
 - Lower-end cards: pick **Software RT** or the **Series S** profile in the launcher (or let **Auto** choose) —
   both run faster. The in-game **F3** panel shows live FPS, frame time, draws, GPU and VRAM.
 
