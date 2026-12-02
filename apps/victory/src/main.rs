@@ -3,6 +3,8 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(windows)]
+mod caches;
 mod census;
 mod inspect;
 #[cfg(windows)]
@@ -10,6 +12,7 @@ mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
+mod title_profile;
 mod shader;
 mod translate;
 #[cfg(windows)]
@@ -195,6 +198,14 @@ struct Cli {
 // Parsed once at start: the size of its largest variant does not matter.
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
+enum ProfileAction {
+    /// Whether a profile is there for the executable.
+    Status { exe: PathBuf },
+    /// Install a chosen profile for the executable.
+    Install { profile: PathBuf, exe: PathBuf },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
@@ -276,7 +287,8 @@ enum Command {
     /// of the translator or the driver. Goes on where it was stopped.
     #[cfg(windows)]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Pipelines made at once (default: two thirds of the logical cores),
+        /// in at most 8 processes (`VICTORY_WARM_PROCESSES`).
         #[arg(long)]
         jobs: Option<usize>,
         /// At most this many pipelines.
@@ -291,6 +303,9 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// (The threads such a process makes them on.)
+        #[arg(long, hide = true)]
+        threads: Option<usize>,
     },
     /// Preload: `shaders` and then `warm` over the title's folder, and the
     /// pipelines a run makes while it loads stored in the pipeline library
@@ -366,6 +381,24 @@ enum Command {
     Replay(Box<replay::Replay>),
     /// Show the resolved configuration and check it.
     Config,
+    /// The title profile for an executable (or its folder): `status` prints
+    /// one line, `loaded <folder>`, `other-version <folder>`, `refused
+    /// <folder>: <why>` or `not-loaded`; `install <profile.toml>` checks the
+    /// chosen profile against the executable and copies it and its tables to
+    /// %LOCALAPPDATA%\foxhound\profiles\<hash> (docs/title-profile-format.md).
+    TitleProfile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+    /// The shader translations of other builds in the cache folder: listed with
+    /// their size, and with --delete removed. This build's, the pipelines, the
+    /// patched images and the data folder (saves) are never touched.
+    #[cfg(windows)]
+    Caches {
+        /// Remove them (without it, only list them).
+        #[arg(long)]
+        delete: bool,
+    },
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -401,7 +434,10 @@ enum Console {
 fn main() -> Result<()> {
     #[cfg(windows)]
     match_d3d12_core();
-    // Before anything else can take the address space it needs.
+    // Before anything else can take the address space it needs: the title's ray tracing asks for
+    // upload memory below 2^37, and on RTX 4090/5080/5090 PCs that range was full by the first
+    // ray-traced frame ("D3D12 XDXR Error: Failed to allocate upload buffer"). Port of
+    // VIctory-NVIDIA e69e39c5 and the upload.rs fixes after it.
     #[cfg(windows)]
     victory_hle::reserve_upload_space();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
@@ -426,6 +462,9 @@ fn main() -> Result<()> {
                 play::preload(&ready.exe);
             }
             victory_core::logging::init("info");
+            // Address space for the title's large heaps, before others take it (after `prepare`:
+            // it reads `VICTORY_TITLE_SPARE_MB` from the settings it puts in place).
+            victory_hle::modules::xmem::reserve_title_spare();
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
@@ -440,6 +479,9 @@ fn main() -> Result<()> {
         return done;
     }
     victory_core::logging::init("info");
+    // Address space for the title's large heaps, before others take it.
+    #[cfg(windows)]
+    victory_hle::modules::xmem::reserve_title_spare();
     match cli.command {
         Command::Inspect {
             file,
@@ -480,7 +522,9 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these, threads } => {
+            warm::run(jobs, limit, again, used, these, threads)
+        }
         #[cfg(windows)]
         Command::Preload { paths, jobs } => {
             // The launcher and the F1 menu's restart pass it as a switch.
@@ -492,7 +536,7 @@ fn main() -> Result<()> {
             }
             play::explain_preload();
             translate::precompile(paths, jobs)?;
-            warm::run(jobs, None, false, false, None)?;
+            warm::run(jobs, None, false, false, None, None)?;
             warm::into_library(jobs)
         }
         #[cfg(windows)]
@@ -532,6 +576,9 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(*options),
         Command::Config => show_config(),
+        Command::TitleProfile { action } => title_profile::command(action),
+        #[cfg(windows)]
+        Command::Caches { delete } => caches::run(delete),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output

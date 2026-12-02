@@ -50,6 +50,12 @@ pub(super) fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
+/// Whether the panel is on the picture now (the FPS counter keeps out of
+/// its corner).
+pub(super) fn shown_now() -> bool {
+    shown().load(Ordering::Relaxed)
+}
+
 /// F3 was pressed since the last call, with one of our windows in front.
 fn pressed() -> bool {
     static DOWN: AtomicBool = AtomicBool::new(false);
@@ -164,7 +170,7 @@ impl Counters {
 
 /// The process's memory in bytes: in physical memory, and committed
 /// (private bytes).
-fn process_memory() -> (u64, u64) {
+pub(super) fn process_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -311,7 +317,7 @@ const FRAME_BUDGET_MS: f32 = 1000.0 / 30.0;
 const BG: [u8; 3] = [18, 19, 24];
 const HEADER_BG: [u8; 3] = [26, 28, 35];
 /// Inner "group" card, a touch lighter than the panel body (launcher's PANEL).
-const PANEL: [u8; 3] = [25, 27, 33];
+const PANEL_BG: [u8; 3] = [25, 27, 33];
 const BORDER: [u8; 3] = [40, 42, 50];
 const GRAPH_BG: [u8; 3] = [13, 14, 18];
 const GRAPH_TARGET: [u8; 3] = [96, 99, 108];
@@ -966,8 +972,8 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     // Launcher-style layout: a rounded header card, then two rounded content
     // cards (timings + graphs, and devices + memory).
     c.round_rect(6, 2, HUD_W - 12, 90, 14, HEADER_BG);
-    c.round_rect(8, 96, HUD_W - 16, 198, 14, PANEL);
-    c.round_rect(8, 300, HUD_W - 16, 162, 14, PANEL);
+    c.round_rect(8, 96, HUD_W - 16, 198, 14, PANEL_BG);
+    c.round_rect(8, 300, HUD_W - 16, 162, 14, PANEL_BG);
     for x in (12..HUD_W - 12).step_by(4) {
         c.rect(x, 3, (HUD_W - 12 - x).min(4), 2, accent(x - 12, HUD_W - 25));
     }

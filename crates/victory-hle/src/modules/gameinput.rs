@@ -1283,6 +1283,7 @@ mod host {
 
     #[derive(Default)]
     pub(super) struct Host {
+        /// Slots last reported empty by XInput and the deadline to probe them again.
         empty_until: [Option<Instant>; PADS],
         mouse: MouseState,
         /// The input snapshot for this poll and the HID connection owning each slot.

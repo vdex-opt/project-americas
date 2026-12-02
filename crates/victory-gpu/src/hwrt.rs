@@ -577,115 +577,6 @@ fn decode_rockstar_quant24_vb(
 // GPU instance-VA remap compute shader (`console_blas_va -> host_blas_va`)
 // ---------------------------------------------------------------------------
 
-/// Remaps `D3D12_RAYTRACING_INSTANCE_DESC::AccelerationStructure` (+0x38)
-/// from console BLAS GPU VA to host DXR BLAS GPU VA via a power-of-2 linear
-/// probing hash table. Missing/zero BLASes get `InstanceMask = 0` and VA = 0
-/// so hardware traversal cleanly skips them without page faulting.
-const REMAP_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
-
-cbuffer Params : register(b0) {
-    uint num_instances;
-    uint table_mask;
-    uint src_bias;
-    // Non-zero: each instance's console BLAS address goes to g_seen (liveness sampling).
-    uint seen_on;
-};
-ByteAddressBuffer g_src : register(t0);
-ByteAddressBuffer g_table : register(t1);
-RWByteAddressBuffer g_dst : register(u0);
-RWByteAddressBuffer g_stats : register(u1);
-RWByteAddressBuffer g_seen : register(u2);
-
-uint hash_u64(uint lo, uint hi) {
-    uint h = lo ^ (hi * 0x9e3779b9u);
-    h ^= h >> 16;
-    h *= 0x85ebca6bu;
-    h ^= h >> 13;
-    h *= 0xc2b2ae35u;
-    h ^= h >> 16;
-    return h;
-}
-
-groupshared uint gs_matched;
-
-[RootSignature(RS)]
-[numthreads(64, 1, 1)]
-void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
-    if (gtid == 0) {
-        gs_matched = 0;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    uint idx = tid.x;
-    if (idx < num_instances) {
-        uint src_off = src_bias + idx * 64;
-        uint dst_off = idx * 64;
-
-        uint4 d0 = g_src.Load4(src_off + 0);
-        uint4 d1 = g_src.Load4(src_off + 16);
-        uint4 d2 = g_src.Load4(src_off + 32);
-        uint4 d3 = g_src.Load4(src_off + 48);
-
-        uint c_lo = d3.z;
-        uint c_hi = d3.w;
-        if (seen_on != 0) {
-            g_seen.Store2(idx * 8, uint2(c_lo, c_hi));
-        }
-        uint h_lo = 0;
-        uint h_hi = 0;
-        bool found = false;
-
-        if ((c_lo | c_hi) != 0) {
-            uint slot = hash_u64(c_lo, c_hi) & table_mask;
-            // Probe up to 64 slots (table load factor <= 0.5).
-            [loop]
-            for (uint step = 0; step < 64; ++step) {
-                uint4 entry = g_table.Load4(((slot + step) & table_mask) * 16);
-                if ((entry.x | entry.y) == 0) {
-                    break;
-                }
-                if (entry.x == c_lo && entry.y == c_hi) {
-                    h_lo = entry.z;
-                    h_hi = entry.w;
-                    found = true;
-                    break;
-                }
-            }
-        }
-
-        if (found) {
-            d3.z = h_lo;
-            d3.w = h_hi;
-            uint dummy;
-            InterlockedAdd(gs_matched, 1, dummy);
-        } else {
-            // Mask off InstanceMask (high 8 bits of dword 12 = d3.x) and clear VA.
-            d3.x &= 0x00FFFFFFu;
-            d3.z = 0;
-            d3.w = 0;
-            if ((c_lo | c_hi) != 0) {
-                uint prev;
-                g_stats.InterlockedAdd(4, 1, prev);
-                if (prev == 0) {
-                    g_stats.Store2(8, uint2(c_lo, c_hi));
-                }
-            }
-        }
-
-        g_dst.Store4(dst_off + 0, d0);
-        g_dst.Store4(dst_off + 16, d1);
-        g_dst.Store4(dst_off + 32, d2);
-        g_dst.Store4(dst_off + 48, d3);
-    }
-
-    GroupMemoryBarrierWithGroupSync();
-    if (gtid == 0 && gs_matched != 0) {
-        uint dummy;
-        g_stats.InterlockedAdd(0, gs_matched, dummy);
-    }
-}
-"#;
 
 #[inline]
 fn hash_u64(va: u64) -> u32 {
@@ -1060,7 +951,7 @@ fn transition(
 impl HwRtManager {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let device5: ID3D12Device5 = device.cast()?;
-        let code = crate::host::compile(REMAP_HLSL, s!("remap"), s!("cs_5_1"))?;
+        let code = crate::host::compile(crate::shader_sources::HWRT_REMAP, s!("remap"), s!("cs_5_1"))?;
         // SAFETY: compiled shader carries its own root signature.
         let (remap_root, remap_pso) = unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
@@ -2677,6 +2568,8 @@ impl HwRtManager {
                 return;
             };
             list.keep(&dest_as.buffer);
+            // The latest top level, for lifted shadow walks ([`bind_latest`]).
+            *LATEST_TOP.lock().unwrap_or_else(|e| e.into_inner()) = Some((b.dest_va, crate::frame::current()));
 
             #[cfg(feature = "diagnostics")]
             list.gpu_breadcrumb(
@@ -2929,6 +2822,11 @@ impl HwRtManager {
 fn manager() -> Option<&'static HwRtManager> {
     static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
     MGR.get_or_init(|| {
+        // The start-up check at the host device's creation ([`start`], from foxhound v0.8.3)
+        // said no, with its reason: the route stays off.
+        if STARTED.get().is_some_and(|s| !s.0) {
+            return None;
+        }
         let host = host()?;
         if !supported(&host.device) {
             tracing::warn!(
@@ -3353,6 +3251,241 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     }
     drop(gone);
     drop(gone_ibs);
+}
+
+// ---------------------------------------------------------------------------
+// From foxhound v0.8.3's hardware ray tracing (P1/P2), on this module's structures
+// ---------------------------------------------------------------------------
+//
+// foxhound wrote its own route (structures built beside the title's builder library, which
+// still runs; a registry with a per-card budget; a backlog with per-frame caps). This module
+// replaces the library instead, so their registry, backlog and interposer hooks are not taken.
+// What is taken: the start-up check at the host device's creation (tier 1.1 and shader model
+// 6.5, said once with the reason, and the structures' budget per card), the binding of the
+// latest top level for lifted shadow-ray walks (`VICTORY_HW_RT_LIFT=shadows`, the shader side
+// in `victory-shader`; `draw.rs` binds it at `SLOT_RT_STRUCTURE` with `USER_RT_TOP`), and its
+// five-second line.
+
+/// Whether hardware ray tracing is asked for (`VICTORY_HW_RT=1`): foxhound's name for
+/// [`requested`].
+pub fn asked() -> bool {
+    requested()
+}
+
+/// What the card offers for it: its ray-tracing tier (10 for 1.0, 11 for 1.1) and highest shader
+/// model (0x65 for 6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardCaps {
+    pub tier: u32,
+    pub shader_model: u32,
+}
+
+/// Whether a card with `caps` can take the route; else why not (said once at start, and the
+/// route stays off: the title's own path runs).
+pub fn card_can(caps: CardCaps) -> Result<(), &'static str> {
+    if caps.tier < 11 {
+        return Err("the card has no DXR tier 1.1 (inline ray queries)");
+    }
+    if caps.shader_model < 0x65 {
+        return Err("the card's driver offers no shader model 6.5");
+    }
+    Ok(())
+}
+
+/// What [`start`] decided: whether the route runs, and the structures' budget in bytes. Unset
+/// (no device made through the check): the manager decides alone, as before.
+static STARTED: OnceLock<(bool, u64)> = OnceLock::new();
+
+/// At the host device's creation, with the route asked for: whether the card can take it
+/// (`caps`: the ray-tracing tier as 10/11 and the shader model), and the budget from its maker and
+/// memory of its own (`card`: PCI vendor id, bytes; `None` for a software adapter, which cannot).
+/// Said once either way; a device made again later keeps the first decision. Off here keeps
+/// [`manager`] from starting.
+pub(crate) fn start(caps: CardCaps, card: Option<(u32, u64)>) {
+    let decided = match (card_can(caps), card) {
+        (Ok(()), Some((vendor, own))) => {
+            let vendor = vendor_of(vendor);
+            // (Own memory stands for DXGI's local budget until the first memory line: about
+            // 0.92 of it, so the tier comes out the same.)
+            let budget = budget(own / 100 * 92, vendor);
+            tracing::info!(?vendor, budget_mb = budget >> 20, "hardware ray tracing: on (VICTORY_HW_RT); structures' budget");
+            (true, budget)
+        }
+        (Ok(()), None) => {
+            tracing::warn!("hardware ray tracing asked for, but no card was chosen for the device: off");
+            (false, 0)
+        }
+        (Err(why), _) => {
+            tracing::warn!(tier = caps.tier, "hardware ray tracing asked for, but {why}: off, the title's own path runs");
+            (false, 0)
+        }
+    };
+    let _ = STARTED.set(decided);
+}
+
+/// The structures' budget in bytes (0 when the route does not run, or before [`start`]).
+pub fn budget_bytes() -> u64 {
+    STARTED.get().map_or(0, |s| s.1)
+}
+
+/// The maker of a PCI vendor id.
+pub fn vendor_of(id: u32) -> Vendor {
+    match id {
+        0x10de => Vendor::Nvidia,
+        0x1002 | 0x1022 => Vendor::Amd,
+        0x8086 => Vendor::Intel,
+        _ => Vendor::Other,
+    }
+}
+
+/// The card's maker, for the structures' budget (AMD's take about twice the bytes per triangle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Other,
+}
+
+/// The structures' budget in bytes: structures, build scratch and compaction temporaries
+/// together, inside the card's local budget `local` (bytes, DXGI). By tier: 6, 8, 12 and 16 GB
+/// cards, never more than 12% of the local budget. (Said at start and in [`line`] beside what
+/// is held; eviction here stays by release and idleness, `VICTORY_HW_RT_EVICT` and
+/// `VICTORY_HW_RT_IDLE_S`.)
+pub fn budget(local: u64, vendor: Vendor) -> u64 {
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+    let (nvidia, amd) = match local {
+        l if l < 7 * GB => (256 * MB, 384 * MB),
+        l if l < 10 * GB => (384 * MB, 640 * MB),
+        l if l < 14 * GB => (768 * MB, 1228 * MB),
+        _ => (1536 * MB, 2048 * MB),
+    };
+    let tier = if vendor == Vendor::Amd { amd } else { nvidia };
+    tier.min(local / 100 * 12)
+}
+
+/// foxhound's host lists hold their own build scratch (`HostList::rt_scratch`) and say here
+/// when it goes. Our builds take theirs from the manager's pool, so the lists hold none and
+/// nothing is counted.
+pub(crate) fn scratch_gone(size: u64) {
+    let _ = size;
+}
+
+/// foxhound's hook for a released buffer: the same as [`title_buffer_released`] (a second
+/// call for the same range finds nothing and returns under the read locks).
+pub(crate) fn released(start: u64, len: u64) {
+    title_buffer_released(start as usize, len as usize);
+}
+
+/// Frames a top level counts as live after it was built: it may still be in flight (lists of up
+/// to two frames ahead) and be traced.
+const LIVE_FRAMES: u64 = 3;
+
+/// The console address of the top level built last, and the frame it was built in.
+static LATEST_TOP: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+/// For a query that traces through the top level at console address `console` in host list
+/// `list`: its host structure's GPU address, if built (kept alive with `list`, as
+/// [`tlas_gpu_va`] keeps it); `None` without one (never the empty structure: the program then
+/// walks its own way).
+pub(crate) fn bind_top(list: &HostList, console: u64) -> Option<u64> {
+    if console == 0 {
+        return None;
+    }
+    let mgr = manager()?;
+    let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+    let entry = map.get(&console).filter(|e| e.kind == AsKind::Tlas)?;
+    list.keep(&entry.buffer);
+    Some(entry.gpu_va)
+}
+
+/// For a dispatch of a program with a lifted query, in host list `list`: the top level built last
+/// within [`LIVE_FRAMES`], bound as [`bind_top`] binds: its console address and its host
+/// structure's GPU address. The program compares the console address with the structure its own
+/// walk names and traces only where they are the same, so one binding a dispatch serves every
+/// program whatever structure it walks.
+pub(crate) fn bind_latest(list: &HostList) -> Option<(u64, u64)> {
+    if !requested() {
+        return None;
+    }
+    let (console, built) = (*LATEST_TOP.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if crate::frame::current().saturating_sub(built) > LIVE_FRAMES {
+        return None;
+    }
+    bind_top(list, console).map(|gpu| (console, gpu))
+}
+
+/// Dispatches of programs with the hardware structure's slot (lifted shadow walks): with a top
+/// level bound there, and without one (their walks answer as without the hardware structure).
+/// For the five-second line, since the last.
+static LIFTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A dispatch of a program that traces with the hardware query, with a top level bound or not.
+pub(crate) fn note_lifted(bound: bool) {
+    LIFTED[usize::from(!bound)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The five-second line while the route runs: the dispatches of lifted programs since the last
+/// line, with the structures held beside the budget. (The builds' own counts are in the
+/// "built native DXR TLAS" line.) Silent when no lifted program ran.
+pub(crate) fn line() {
+    if !requested() {
+        return;
+    }
+    let lifted = LIFTED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if lifted == [0, 0] {
+        return;
+    }
+    let held_mb = manager().map_or(0, |mgr| {
+        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen = HashSet::with_capacity(map.len());
+        map.values().filter(|e| seen.insert(e.gpu_va)).map(|e| e.size).sum::<u64>() >> 20
+    });
+    tracing::info!(
+        held_mb,
+        budget_mb = budget_bytes() >> 20,
+        evictions = STATS[5].load(Ordering::Relaxed),
+        dispatches_with_slot_bound = lifted[0],
+        dispatches_with_slot_unbound = lifted[1],
+        "hardware ray tracing: lifted dispatches since the last line"
+    );
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+
+    #[test]
+    fn the_card_needs_tier_1_1_and_shader_model_6_5() {
+        assert!(card_can(CardCaps { tier: 11, shader_model: 0x66 }).is_ok());
+        assert!(card_can(CardCaps { tier: 10, shader_model: 0x66 }).is_err());
+        assert!(card_can(CardCaps { tier: 11, shader_model: 0x64 }).is_err());
+    }
+
+    #[test]
+    fn vendors_by_pci_id() {
+        assert_eq!(vendor_of(0x10de), Vendor::Nvidia);
+        assert_eq!(vendor_of(0x1002), Vendor::Amd);
+        assert_eq!(vendor_of(0x8086), Vendor::Intel);
+        assert_eq!(vendor_of(0x1414), Vendor::Other);
+    }
+
+    #[test]
+    fn budgets_by_tier_and_vendor() {
+        // DXGI's local budgets of 6, 8, 12 and 16 GB cards (about 5.5, 7.3, 10.9 and 15 GiB).
+        assert_eq!(budget(5632 * MB, Vendor::Nvidia), 256 * MB);
+        assert_eq!(budget(7475 * MB, Vendor::Amd), 640 * MB);
+        assert_eq!(budget(11162 * MB, Vendor::Nvidia), 768 * MB);
+        assert_eq!(budget(15 * GB, Vendor::Nvidia), 1536 * MB);
+        // The AMD top tier is held to 12% of the local budget.
+        assert_eq!(budget(15 * GB, Vendor::Amd), 15 * GB / 100 * 12);
+        // Never past 12% of the local budget.
+        assert_eq!(budget(3 * GB, Vendor::Amd), 3 * GB / 100 * 12);
+    }
 }
 
 #[cfg(test)]

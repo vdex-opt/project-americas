@@ -16,6 +16,12 @@
 //! barriers and 17 wave operations in the module): the same form the tree this comes from gave
 //! it before the rewrite, where the rectangles were seen. Rewritten, the module has no barrier,
 //! no LDS and no wave operation at all.
+//!
+//! Foxhound (v0.8.3) moved this program's patches into the title profile (roles
+//! `tile_list_append` and `tile_list_local_plain`, applied by `profile_roles::patch` before
+//! translation). Both stay here: a profile's patches are applied first; this built-in rewrite
+//! then only takes code that still has the stock fingerprint (a patched program is left as it
+//! is), so a run without a profile keeps the fix.
 
 use std::ops::Range;
 

@@ -29,6 +29,7 @@ pub mod frame_rate;
 // patches (from trustno1-coder/VIctory-NVIDIA's history, via Ranxanat0r's fork).
 #[cfg(windows)]
 mod hooks;
+pub mod patch_groups;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
@@ -65,7 +66,7 @@ pub use threads::disable_thread_calls;
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, WithTitleDlls, file_in, load, load_title_dll, load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

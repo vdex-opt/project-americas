@@ -127,6 +127,19 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    // A test switch (`VICTORY_ALPHA_TO_COVERAGE=0`): alpha to coverage off. With one sample a
+    // pixel the host keeps a pixel of alpha 0.5 or more and drops the rest; the console
+    // dithers it, which the title's fades between levels of detail may count on. After
+    // upstream VIctory c122f279 (zeex64).
+    if blend.AlphaToCoverageEnable.as_bool() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("a pipeline asks for alpha to coverage"));
+        if std::env::var_os("VICTORY_ALPHA_TO_COVERAGE").is_some_and(|v| v == "0") {
+            let mut off = *blend;
+            off.AlphaToCoverageEnable = false.into();
+            return host_blend(&off, targets);
+        }
+    }
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
     let blends = |i: usize| {
@@ -422,6 +435,16 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        let made = Self::make(shaders, g);
+        // Made: with `VICTORY_DROP_DXIL=1` its shaders' host code goes until
+        // a pipeline of them is made again (read back from the shader cache).
+        if made.is_some() {
+            shaders.iter().for_each(|s| s.let_dxil_go());
+        }
+        made
+    }
+
+    fn make(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -467,7 +490,39 @@ impl HostPipeline {
         for (s, _) in &stages {
             s.translated()?;
         }
+        // Mesh shaders whose standalone output footprint exceeds D3D12's 32 KiB
+        // limit are re-translated together with their paired pixel shader,
+        // pruning outputs the pixel shader never reads.
+        let linked = if let Some(ms) = mesh
+            && victory_shader::emit::mesh_output_bytes(&ms.dxil()?)
+                .is_some_and(|n| n > victory_shader::emit::MESH_OUTPUT_LIMIT)
+        {
+            let Some(pair) = super::translate_linked(ms, find("pixel").map(Arc::as_ref)) else {
+                return refuse(
+                    "the mesh shader exceeds the 32 KiB output budget and could not be linked",
+                    shaders,
+                );
+            };
+            Some(pair)
+        } else {
+            None
+        };
+        let stages: Vec<(&Arc<Shader>, D3D12_SHADER_VISIBILITY)> = match &linked {
+            Some((ms, ps)) => {
+                let mut v = vec![(ms, D3D12_SHADER_VISIBILITY_MESH)];
+                if let Some(ps) = ps {
+                    v.push((ps, D3D12_SHADER_VISIBILITY_PIXEL));
+                }
+                v
+            }
+            None => stages,
+        };
         let host = host()?;
+        // `VICTORY_PIPELINE_JOURNAL=1`: noted while it is made; refused if
+        // making it ended an earlier run (`super::journal`).
+        let key = stages.iter().map(|(s, _)| s.hash.as_str()).collect::<Vec<_>>().join("+");
+        let detail = stages.iter().map(|(s, _)| format!("{}-{}", s.stage, s.container.len())).collect::<Vec<_>>().join("+");
+        let _pending = super::journal::enter(&key, &detail)?;
 
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
         // SAFETY: the feature query writes the structure of the given size.
@@ -534,7 +589,10 @@ impl HostPipeline {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
-                    // address and its fault notes.
+                    // address and its fault notes, and a lifted query's top
+                    // level (an acceleration structure: a root SRV of it
+                    // needs no size, and in a table it would need an
+                    // acceleration-structure view, not a raw one).
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
                     } else {
@@ -544,6 +602,7 @@ impl HostPipeline {
                             || (victory_shader::emit::SLOT_TLAS_BASE
                                 ..=victory_shader::emit::SLOT_TLAS_MAX)
                                 .contains(&slot)
+                            || slot == victory_shader::emit::SLOT_RT_STRUCTURE
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
@@ -627,9 +686,10 @@ impl HostPipeline {
         // The vertex or mesh stage first, then the geometry and pixel stages if any.
         let at = |visibility| stages.iter().position(|&(_, v)| v == visibility).unwrap_or(usize::MAX);
         let (gs_at, ps_at) = (at(D3D12_SHADER_VISIBILITY_GEOMETRY), at(D3D12_SHADER_VISIBILITY_PIXEL));
-        let dxil = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice())
-        };
+        // (Each stage's host code, held while the pipeline is made: it may be
+        // let go of after, `Shader::let_dxil_go`.)
+        let codes: Vec<Option<Arc<Vec<u8>>>> = stages.iter().map(|(s, _)| s.dxil()).collect();
+        let dxil = |i: usize| codes.get(i).and_then(Option::as_ref).map(|c| c.as_slice());
         let code = |i| {
             dxil(i).map_or(D3D12_SHADER_BYTECODE::default(), |bytes| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
@@ -692,7 +752,12 @@ impl HostPipeline {
         } else {
             false
         };
-        let state = g.describe();
+        let mut state = g.describe();
+        // (A pipeline made with alpha to coverage turned off has a name of its own in the
+        // library: `VICTORY_ALPHA_TO_COVERAGE=0`.)
+        if g.blend.AlphaToCoverageEnable.as_bool() && std::env::var_os("VICTORY_ALPHA_TO_COVERAGE").is_some_and(|v| v == "0") {
+            state.push_str(" alpha-to-coverage-off");
+        }
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
@@ -735,9 +800,8 @@ impl HostPipeline {
         let mut rect_gs = None;
         // (not behind the title's own geometry stage)
         if g.topology.0 == RECTANGLES && gs_at == usize::MAX {
-            let ps = stages.get(ps_at).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let vs = dxil(0)?;
+            match victory_shader::emit::rect_list_gs(vs, dxil(ps_at)) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
